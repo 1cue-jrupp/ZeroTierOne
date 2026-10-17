@@ -42,6 +42,9 @@
 // Create a fake unused default route to force detection of network type on networks without gateways
 #define ZT_WINDOWS_CREATE_FAKE_DEFAULT_ROUTE
 
+// Number of consecutive failed adapter status checks (one every ~2.5s) before the tap is reset
+#define ZT_WINDOWS_TAP_BORKED_CHECKS 3
+
 // Function signatures of dynamically loaded functions, from newdev.h, setupapi.h, and cfgmgr32.h
 typedef BOOL(WINAPI* UpdateDriverForPlugAndPlayDevicesA_t)(_In_opt_ HWND hwndParent, _In_ LPCSTR HardwareId, _In_ LPCSTR FullInfPath, _In_ DWORD InstallFlags, _Out_opt_ PBOOL bRebootRequired);
 typedef BOOL(WINAPI* SetupDiGetINFClassA_t)(_In_ PCSTR InfName, _Out_ LPGUID ClassGuid, _Out_writes_(ClassNameSize) PSTR ClassName, _In_ DWORD ClassNameSize, _Out_opt_ PDWORD RequiredSize);
@@ -197,6 +200,8 @@ static Mutex _systemTapInitLock;
 static Mutex _systemDeviceManagementLock;
 
 }	// anonymous namespace
+
+std::atomic<unsigned long> WindowsEthernetTap::_readyGeneration(0);
 
 std::string WindowsEthernetTap::addNewPersistentTapDevice(const char* pathToInf, std::string& deviceInstanceId)
 {
@@ -1101,6 +1106,10 @@ void WindowsEthernetTap::threadMain() throw()
 			}
 #endif
 
+			// Must be set before syncing IPs since _syncIps() is a no-op until the tap is initialized.
+			// This assigns any IPs added via addIp() while the tap was still being opened.
+			_initialized = true;
+
 			// Assign or re-assign any should-be-assigned IPs in case we have restarted
 			{
 				Mutex::Lock _l(_assignedIps_m);
@@ -1119,10 +1128,13 @@ void WindowsEthernetTap::threadMain() throw()
 			ReadFile(_tap, tapReadBuf, sizeof(tapReadBuf), NULL, &tapOvlRead);
 			bool writeInProgress = false;
 			ULONGLONG timeOfLastBorkCheck = GetTickCount64();
-			_initialized = true;
+			unsigned int borkedCheckCount = 0;
 			unsigned int oldmtu = _mtu;
 
 			setFriendlyName(_friendlyName.c_str());
+
+			// Let the service know a tap is (re)ready so it can sync routes and bindings right away
+			++_readyGeneration;
 
 			while (_run) {
 				DWORD waitResult = WaitForMultipleObjectsEx(writeInProgress ? 3 : 2, wait4, FALSE, 2500, TRUE);
@@ -1137,6 +1149,12 @@ void WindowsEthernetTap::threadMain() throw()
 				// check fixes a while boatload of Windows adapter 'coma' issues after
 				// sleep/wake and when adapters are added/removed. Basically if the tap
 				// device is borked, whack it.
+				//
+				// Adding or removing another adapter (e.g. joining or leaving a different
+				// network) can make this adapter report a non-up state for a moment while
+				// Windows rebinds the network stack. Only whack the device if it stays
+				// down for several consecutive checks, since the whack itself (disable and
+				// re-enable twice) takes the network down for much longer than the glitch.
 				{
 					ULONGLONG tc = GetTickCount64();
 					if ((tc - timeOfLastBorkCheck) >= 2500) {
@@ -1162,8 +1180,12 @@ void WindowsEthernetTap::threadMain() throw()
 							}
 
 							if (isBorked) {
-								// Close and reopen tap device if there's an issue (outer loop)
-								break;
+								// Close and reopen tap device if the issue persists (outer loop)
+								if (++borkedCheckCount >= ZT_WINDOWS_TAP_BORKED_CHECKS)
+									break;
+							}
+							else {
+								borkedCheckCount = 0;
 							}
 						}
 					}

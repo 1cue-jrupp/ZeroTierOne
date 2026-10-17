@@ -163,6 +163,23 @@ using json = nlohmann::json;
 // Maximum write buffer size for outgoing TCP connections (sanity limit)
 #define ZT_TCP_MAX_WRITEQ_SIZE 33554432
 
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+#include <atomic>
+#include <iphlpapi.h>
+#include <netioapi.h>
+
+// Minimum time between binding refreshes triggered by IP address change notifications
+#define ZT_WIN_IP_CHANGE_MIN_REFRESH_INTERVAL 2000
+
+// Set by Windows (on a system thread) whenever a unicast IP address is added, removed or changed
+static std::atomic<bool> s_winUnicastIpAddressChanged(false);
+
+static VOID NETIOAPI_API_ SwinUnicastIpAddressChanged(PVOID callerContext, PMIB_UNICASTIPADDRESS_ROW row, MIB_NOTIFICATION_TYPE notificationType)
+{
+	s_winUnicastIpAddressChanged = true;
+}
+#endif
+
 // TCP activity timeout
 #define ZT_TCP_ACTIVITY_TIMEOUT 60000
 
@@ -1010,6 +1027,7 @@ class OneServiceImpl : public OneService {
 	{
 #ifdef __WINDOWS__
 		WinFWHelper::removeICMPRules();
+		WinFWHelper::flush(10000);
 #endif
 
 		_rxPacketQueue.stop();
@@ -1113,6 +1131,12 @@ class OneServiceImpl : public OneService {
 
 	virtual ReasonForTermination run()
 	{
+#ifdef __WINDOWS__
+		// Remove ICMP rules left over from an unclean shutdown. They are re-created for
+		// all assigned IPs as networks come up. (Queued, so this does not delay startup.)
+		WinFWHelper::removeICMPRules();
+#endif
+
 		try {
 			{
 				const std::string authTokenPath(_homePath + ZT_PATH_SEPARATOR_S "authtoken.secret");
@@ -1306,6 +1330,11 @@ class OneServiceImpl : public OneService {
 			int64_t lastCleanedPeersDb = 0;
 			int64_t lastLocalConfFileCheck = OSUtils::now();
 			int64_t lastOnline = lastLocalConfFileCheck;
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+			unsigned long lastTapReadyGeneration = 0;
+			HANDLE ipChangeNotification = NULL;
+			NotifyUnicastIpAddressChange(AF_UNSPEC, &SwinUnicastIpAddressChanged, nullptr, FALSE, &ipChangeNotification);
+#endif
 
 			for (;;) {
 				_run_m.lock();
@@ -1342,8 +1371,26 @@ class OneServiceImpl : public OneService {
 					}
 				}
 
+				// Refresh bindings and routes immediately when a tap device has become ready (after a join,
+				// at startup or after a tap reset) or when IP addresses changed (e.g. the physical adapter
+				// got its DHCP lease after the service started) instead of waiting for the next periodic refresh.
+				bool forceBindRefresh = false;
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+				{
+					const unsigned long g = WindowsEthernetTap::readyGeneration();
+					if (g != lastTapReadyGeneration) {
+						lastTapReadyGeneration = g;
+						forceBindRefresh = true;
+					}
+					if ((now - lastBindRefresh) >= ZT_WIN_IP_CHANGE_MIN_REFRESH_INTERVAL) {
+						if (s_winUnicastIpAddressChanged.exchange(false))
+							forceBindRefresh = true;
+					}
+				}
+#endif
+
 				// Refresh bindings in case device's interfaces have changed, and also sync routes to update any shadow routes (e.g. shadow default)
-				if (((now - lastBindRefresh) >= (_node->bondController()->inUse() ? ZT_BINDER_REFRESH_PERIOD / 4 : ZT_BINDER_REFRESH_PERIOD)) || restarted) {
+				if (((now - lastBindRefresh) >= (_node->bondController()->inUse() ? ZT_BINDER_REFRESH_PERIOD / 4 : ZT_BINDER_REFRESH_PERIOD)) || restarted || forceBindRefresh) {
 					// If secondary port is not configured to a constant value and we've been offline for a while,
 					// bind a new secondary port. This is a workaround for a "coma" issue caused by buggy NATs that stop
 					// working on one port after a while.
@@ -1441,6 +1488,11 @@ class OneServiceImpl : public OneService {
 				clockShouldBe = now + (int64_t)delay;
 				_phy.poll(delay);
 			}
+
+#if defined(__WINDOWS__) && ! defined(ZT_SDK)
+			if (ipChangeNotification)
+				CancelMibChangeNotify2(ipChangeNotification);
+#endif
 		}
 		catch (std::exception& e) {
 			Mutex::Lock _l(_termReason_m);
@@ -3606,26 +3658,10 @@ class OneServiceImpl : public OneService {
 				n.setConfig(nwc);
 
 				if (n.tap()) {	 // sanity check
-#if defined(__WINDOWS__) && ! defined(ZT_SDK)
-					// wait for up to 5 seconds for the WindowsEthernetTap to actually be initialized
-					//
-					// without WindowsEthernetTap::isInitialized() returning true, the won't actually
-					// be online yet and setting managed routes on it will fail.
-					//
-					// Release _nets_m for the duration of this wait.
-					std::shared_ptr<EthernetTap> tapCopy = n.tap();
-					_nets_m.unlock();
-					const int MAX_SLEEP_COUNT = 500;
-					for (int i = 0; ! ((WindowsEthernetTap*)(tapCopy.get()))->isInitialized() && i < MAX_SLEEP_COUNT; i++) {
-						Sleep(10);
-					}
-					_nets_m.lock();
-					// Re-look it up and bail if it was removed while we were sleeping.
-					std::map<uint64_t, NetworkState>::iterator nit = _nets.find(nwid);
-					if (nit == _nets.end() || ! nit->second.tap()) {
-						return -999;
-					}
-#endif
+					// On Windows the tap may still be opening here. We don't wait for it since this
+					// runs on the thread that processes traffic for all networks: IPs added now are
+					// assigned by the tap thread once it is open, and routes that cannot be set yet
+					// are synced by the main loop as soon as the tap reports ready.
 					syncManagedStuff(n, true, true, true);
 					n.tap()->setMtu(nwc->mtu);
 				}

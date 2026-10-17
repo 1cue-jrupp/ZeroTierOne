@@ -12,10 +12,20 @@
 #include "../node/InetAddress.hpp"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace ZeroTier {
 
+/**
+ * Manages per-IP ICMP allow rules in the Windows firewall
+ *
+ * All operations are queued and executed asynchronously on a dedicated
+ * worker thread via the Windows Firewall COM API (INetFwPolicy2). Callers
+ * (e.g. the service main loop) are therefore never blocked by firewall
+ * operations, which previously spawned a PowerShell process per call and
+ * waited for it to exit.
+ */
 class WinFWHelper {
   public:
 	static void newICMPRule(const InetAddress& ip, uint64_t nwid);
@@ -23,14 +33,13 @@ class WinFWHelper {
 	static void removeICMPRules(uint64_t nwid);
 	static void removeICMPRules();
 
-  private:
-	static void _run(std::string cmd);
-	static void newICMPv4Rule(std::string address, uint64_t nwid);
-	static void newICMPv6Rule(std::string address, uint64_t nwid);
-	static void removeICMPv4Rule(std::string address, uint64_t nwid);
-	static void removeICMPv6Rule(std::string address, uint64_t nwid);
-	static void removeICMPv4Rules(uint64_t nwid);
-	static void removeICMPv6Rules(uint64_t nwid);
+	/**
+	 * Wait until all queued firewall operations have been executed
+	 *
+	 * @param timeoutMs Maximum time to wait in milliseconds
+	 * @return True if the queue was drained within the timeout
+	 */
+	static bool flush(unsigned int timeoutMs);
 };
 
 }	// namespace ZeroTier

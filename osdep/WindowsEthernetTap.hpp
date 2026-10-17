@@ -16,6 +16,7 @@
 #include "../osdep/Thread.hpp"
 #include "EthernetTap.hpp"
 
+#include <atomic>
 #include <ifdef.h>
 #include <queue>
 #include <stdexcept>
@@ -113,7 +114,17 @@ class WindowsEthernetTap : public EthernetTap {
 		return _initialized;
 	};
 
+	/**
+	 * @return Counter incremented every time any tap device has been (re)opened and is ready for use
+	 */
+	static unsigned long readyGeneration()
+	{
+		return _readyGeneration.load();
+	}
+
   private:
+	static std::atomic<unsigned long> _readyGeneration;
+
 	NET_IFINDEX _getDeviceIndex();	 // throws on failure
 	std::vector<std::string> _getRegistryIPv4Value(const char* regKey);
 	void _setRegistryIPv4Value(const char* regKey, const std::vector<std::string>& value);
