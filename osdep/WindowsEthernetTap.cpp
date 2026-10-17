@@ -45,6 +45,9 @@
 // Number of consecutive failed adapter status checks (one every ~2.5s) before the tap is reset
 #define ZT_WINDOWS_TAP_BORKED_CHECKS 3
 
+// Number of registry searches (one every 250ms after the first retry) for a newly created tap device
+#define ZT_WINDOWS_NEW_TAP_SEARCH_ATTEMPTS 40
+
 // Function signatures of dynamically loaded functions, from newdev.h, setupapi.h, and cfgmgr32.h
 typedef BOOL(WINAPI* UpdateDriverForPlugAndPlayDevicesA_t)(_In_opt_ HWND hwndParent, _In_ LPCSTR HardwareId, _In_ LPCSTR FullInfPath, _In_ DWORD InstallFlags, _Out_opt_ PBOOL bRebootRequired);
 typedef BOOL(WINAPI* SetupDiGetINFClassA_t)(_In_ PCSTR InfName, _Out_ LPGUID ClassGuid, _Out_writes_(ClassNameSize) PSTR ClassName, _In_ DWORD ClassNameSize, _Out_opt_ PDWORD RequiredSize);
@@ -70,6 +73,18 @@ typedef BOOL(
 typedef CONFIGRET(WINAPI* CM_Get_Device_ID_ExA_t)(_In_ DEVINST dnDevInst, _Out_writes_(BufferLen) PSTR Buffer, _In_ ULONG BufferLen, _In_ ULONG ulFlags, _In_opt_ HMACHINE hMachine);
 typedef BOOL(
 	WINAPI* SetupDiGetDeviceInstanceIdA_t)(_In_ HDEVINFO DeviceInfoSet, _In_ PSP_DEVINFO_DATA DeviceInfoData, _Out_writes_opt_(DeviceInstanceIdSize) PSTR DeviceInstanceId, _In_ DWORD DeviceInstanceIdSize, _Out_opt_ PDWORD RequiredSize);
+typedef BOOL(WINAPI* SetupDiGetDeviceRegistryPropertyA_t)(
+	_In_ HDEVINFO DeviceInfoSet,
+	_In_ PSP_DEVINFO_DATA DeviceInfoData,
+	_In_ DWORD Property,
+	_Out_opt_ PDWORD PropertyRegDataType,
+	_Out_writes_bytes_to_opt_(PropertyBufferSize, *RequiredSize) PBYTE PropertyBuffer,
+	_In_ DWORD PropertyBufferSize,
+	_Out_opt_ PDWORD RequiredSize);
+typedef BOOL(WINAPI* SetupDiGetDeviceInstallParamsA_t)(_In_ HDEVINFO DeviceInfoSet, _In_opt_ PSP_DEVINFO_DATA DeviceInfoData, _Out_ PSP_DEVINSTALL_PARAMS_A DeviceInstallParams);
+typedef BOOL(WINAPI* SetupDiSetDeviceInstallParamsA_t)(_In_ HDEVINFO DeviceInfoSet, _In_opt_ PSP_DEVINFO_DATA DeviceInfoData, _In_ PSP_DEVINSTALL_PARAMS_A DeviceInstallParams);
+typedef BOOL(WINAPI* SetupDiBuildDriverInfoList_t)(_In_ HDEVINFO DeviceInfoSet, _Inout_opt_ PSP_DEVINFO_DATA DeviceInfoData, _In_ DWORD DriverType);
+typedef BOOL(WINAPI* DiInstallDevice_t)(_In_opt_ HWND hwndParent, _In_ HDEVINFO DeviceInfoSet, _In_ PSP_DEVINFO_DATA DeviceInfoData, _In_opt_ PSP_DRVINFO_DATA_A DriverInfoData, _In_ DWORD Flags, _Out_opt_ PBOOL NeedReboot);
 
 namespace ZeroTier {
 
@@ -144,6 +159,15 @@ class WindowsEthernetTapEnv {
 			fprintf(stderr, "FATAL: SetupDiGetDeviceInstanceIdA not found in setupapi.dll\r\n");
 			_exit(1);
 		}
+		if (! (this->SetupDiGetDeviceRegistryPropertyA = (SetupDiGetDeviceRegistryPropertyA_t)GetProcAddress(setupApiMod, "SetupDiGetDeviceRegistryPropertyA"))) {
+			fprintf(stderr, "FATAL: SetupDiGetDeviceRegistryPropertyA not found in setupapi.dll\r\n");
+			_exit(1);
+		}
+
+		// Optional: used to install the driver on a single new device (see addNewPersistentTapDevice())
+		this->SetupDiGetDeviceInstallParamsA = (SetupDiGetDeviceInstallParamsA_t)GetProcAddress(setupApiMod, "SetupDiGetDeviceInstallParamsA");
+		this->SetupDiSetDeviceInstallParamsA = (SetupDiSetDeviceInstallParamsA_t)GetProcAddress(setupApiMod, "SetupDiSetDeviceInstallParamsA");
+		this->SetupDiBuildDriverInfoList = (SetupDiBuildDriverInfoList_t)GetProcAddress(setupApiMod, "SetupDiBuildDriverInfoList");
 
 		newDevMod = LoadLibraryA("newdev.dll");
 		if (! newDevMod) {
@@ -154,6 +178,7 @@ class WindowsEthernetTapEnv {
 			fprintf(stderr, "FATAL: UpdateDriverForPlugAndPlayDevicesA not found in newdev.dll\r\n");
 			_exit(1);
 		}
+		this->DiInstallDevice = (DiInstallDevice_t)GetProcAddress(newDevMod, "DiInstallDevice");   // optional
 
 		cfgMgrMod = LoadLibraryA("cfgmgr32.dll");
 		if (! cfgMgrMod) {
@@ -171,6 +196,7 @@ class WindowsEthernetTapEnv {
 	std::string tapDriverName;
 
 	UpdateDriverForPlugAndPlayDevicesA_t UpdateDriverForPlugAndPlayDevicesA;
+	DiInstallDevice_t DiInstallDevice;
 
 	SetupDiGetINFClassA_t SetupDiGetINFClassA;
 	SetupDiCreateDeviceInfoList_t SetupDiCreateDeviceInfoList;
@@ -183,6 +209,10 @@ class WindowsEthernetTapEnv {
 	SetupDiEnumDeviceInfo_t SetupDiEnumDeviceInfo;
 	SetupDiSetClassInstallParamsA_t SetupDiSetClassInstallParamsA;
 	SetupDiGetDeviceInstanceIdA_t SetupDiGetDeviceInstanceIdA;
+	SetupDiGetDeviceRegistryPropertyA_t SetupDiGetDeviceRegistryPropertyA;
+	SetupDiGetDeviceInstallParamsA_t SetupDiGetDeviceInstallParamsA;
+	SetupDiSetDeviceInstallParamsA_t SetupDiSetDeviceInstallParamsA;
+	SetupDiBuildDriverInfoList_t SetupDiBuildDriverInfoList;
 
 	CM_Get_Device_ID_ExA_t CM_Get_Device_ID_ExA;
 
@@ -198,6 +228,76 @@ static Mutex _systemTapInitLock;
 
 // Only perform installation or uninstallation options one at a time
 static Mutex _systemDeviceManagementLock;
+
+// Returns the device instance ID (e.g. ROOT\NET\0001) of the network adapter whose driver
+// registry key is the given subkey of the network adapter class key, or an empty string.
+//
+// The "DeviceInstanceID" value stored in that registry key cannot be trusted: older versions
+// wrote the ID of a newly created device into whichever unused adapter key they then claimed,
+// which can belong to a different device. Acting on such an ID disables, re-enables or deletes
+// the wrong adapter, e.g. the one of another network, so always ask SetupAPI instead.
+static std::string _deviceInstanceIdForClassSubkey(const std::string& subkeyName)
+{
+	static const GUID netClassGuid = { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+
+	std::string result;
+	HDEVINFO devInfo = WINENV.SetupDiGetClassDevsExA(&netClassGuid, (PCSTR)0, (HWND)0, 0, (HDEVINFO)0, (PCSTR)0, (PVOID)0);
+	if (devInfo == INVALID_HANDLE_VALUE)
+		return result;
+
+	SP_DEVINFO_DATA devInfoData;
+	memset(&devInfoData, 0, sizeof(devInfoData));
+	devInfoData.cbSize = sizeof(devInfoData);
+	for (DWORD devIndex = 0; WINENV.SetupDiEnumDeviceInfo(devInfo, devIndex, &devInfoData); devIndex++) {
+		char driverKey[256];   // e.g. {4d36e972-e325-11ce-bfc1-08002be10318}\0015
+		memset(driverKey, 0, sizeof(driverKey));
+		if (WINENV.SetupDiGetDeviceRegistryPropertyA(devInfo, &devInfoData, SPDRP_DRIVER, (PDWORD)0, (PBYTE)driverKey, sizeof(driverKey) - 1, (PDWORD)0)) {
+			const char* sk = strrchr(driverKey, '\\');
+			if ((sk) && (! stricmp(sk + 1, subkeyName.c_str()))) {
+				char iid[256];
+				if (WINENV.CM_Get_Device_ID_ExA(devInfoData.DevInst, iid, sizeof(iid), 0, (HMACHINE)0) == CR_SUCCESS)
+					result = iid;
+				break;
+			}
+		}
+	}
+
+	WINENV.SetupDiDestroyDeviceInfoList(devInfo);
+	return result;
+}
+
+// Installs the tap driver from the given INF on this one (newly created) device only.
+//
+// UpdateDriverForPlugAndPlayDevices() instead (re)installs the driver on every device with our
+// hardware ID, which removes and restarts the adapters of all other joined networks and briefly
+// interrupts their traffic every time a network is joined. It is therefore only used as a fallback.
+static bool _installDriverOnDevice(HDEVINFO deviceInfoSet, PSP_DEVINFO_DATA deviceInfoData, const char* pathToInf)
+{
+	if (! (WINENV.DiInstallDevice && WINENV.SetupDiGetDeviceInstallParamsA && WINENV.SetupDiSetDeviceInstallParamsA && WINENV.SetupDiBuildDriverInfoList))
+		return false;
+
+	// Only consider drivers from our own INF file
+	SP_DEVINSTALL_PARAMS_A installParams;
+	memset(&installParams, 0, sizeof(installParams));
+	installParams.cbSize = sizeof(installParams);
+	if (! WINENV.SetupDiGetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams))
+		return false;
+	const size_t pathLen = strlen(pathToInf);
+	if (pathLen >= sizeof(installParams.DriverPath))
+		return false;
+	memcpy(installParams.DriverPath, pathToInf, pathLen + 1);
+	installParams.Flags |= DI_ENUMSINGLEINF;
+	if (! WINENV.SetupDiSetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams))
+		return false;
+
+	if (! WINENV.SetupDiBuildDriverInfoList(deviceInfoSet, deviceInfoData, SPDIT_COMPATDRIVER))
+		return false;
+	if (! WINENV.SetupDiCallClassInstaller(DIF_SELECTBESTCOMPATDRV, deviceInfoSet, deviceInfoData))
+		return false;
+
+	BOOL rebootRequired = FALSE;
+	return (WINENV.DiInstallDevice((HWND)0, deviceInfoSet, deviceInfoData, (PSP_DRVINFO_DATA_A)0, 0, &rebootRequired) != FALSE);
+}
 
 }	// anonymous namespace
 
@@ -236,10 +336,19 @@ std::string WindowsEthernetTap::addNewPersistentTapDevice(const char* pathToInf,
 		return std::string("SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed");
 	}
 
-	// HACK: During upgrades, this can fail while the installer is still running. So make 60 attempts
-	// with a 1s delay between each attempt.
+	// HACK: During upgrades, this can fail while the installer is still running. So retry with a 1s
+	// delay between attempts, first installing on just the new device and then (as a fallback) via
+	// UpdateDriverForPlugAndPlayDevices(), which disrupts all other ZeroTier adapters.
 	bool driverInstalled = false;
-	for (int retryCounter = 0; retryCounter < 60; ++retryCounter) {
+	for (int retryCounter = 0; retryCounter < 10; ++retryCounter) {
+		if (_installDriverOnDevice(deviceInfoSet, &deviceInfoData, pathToInf)) {
+			driverInstalled = true;
+			break;
+		}
+		else
+			Sleep(1000);
+	}
+	for (int retryCounter = 0; (! driverInstalled) && (retryCounter < 60); ++retryCounter) {
 		BOOL rebootRequired = FALSE;
 		if (WINENV.UpdateDriverForPlugAndPlayDevicesA((HWND)0, WINENV.tapDriverName.c_str(), pathToInf, INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &rebootRequired)) {
 			driverInstalled = true;
@@ -289,11 +398,13 @@ std::string WindowsEthernetTap::destroyAllLegacyPersistentTapDevices()
 					data[dataLen] = '\0';
 
 					if ((! strnicmp(data, "zttap", 5)) && (WINENV.tapDriverName != data)) {
-						std::string instanceIdPath;
-						type = 0;
-						dataLen = sizeof(data);
-						if (RegGetValueA(nwAdapters, subkeyName, "DeviceInstanceID", RRF_RT_ANY, &type, (PVOID)data, &dataLen) == ERROR_SUCCESS)
-							instanceIdPath.assign(data, dataLen);
+						std::string instanceIdPath(_deviceInstanceIdForClassSubkey(subkeyName));
+						if (instanceIdPath.length() == 0) {
+							type = 0;
+							dataLen = sizeof(data);
+							if (RegGetValueA(nwAdapters, subkeyName, "DeviceInstanceID", RRF_RT_ANY, &type, (PVOID)data, &dataLen) == ERROR_SUCCESS)
+								instanceIdPath = data;
+						}
 						if (instanceIdPath.length() != 0)
 							instanceIdPathsToRemove.insert(instanceIdPath);
 					}
@@ -343,11 +454,13 @@ std::string WindowsEthernetTap::destroyAllPersistentTapDevices()
 					data[dataLen] = '\0';
 
 					if (! strnicmp(data, "zttap", 5)) {
-						std::string instanceIdPath;
-						type = 0;
-						dataLen = sizeof(data);
-						if (RegGetValueA(nwAdapters, subkeyName, "DeviceInstanceID", RRF_RT_ANY, &type, (PVOID)data, &dataLen) == ERROR_SUCCESS)
-							instanceIdPath.assign(data, dataLen);
+						std::string instanceIdPath(_deviceInstanceIdForClassSubkey(subkeyName));
+						if (instanceIdPath.length() == 0) {
+							type = 0;
+							dataLen = sizeof(data);
+							if (RegGetValueA(nwAdapters, subkeyName, "DeviceInstanceID", RRF_RT_ANY, &type, (PVOID)data, &dataLen) == ERROR_SUCCESS)
+								instanceIdPath = data;
+						}
 						if (instanceIdPath.length() != 0)
 							instanceIdPathsToRemove.insert(instanceIdPath);
 					}
@@ -548,7 +661,13 @@ WindowsEthernetTap::WindowsEthernetTap(
 	bool creatingNewDevice = (_netCfgInstanceId.length() == 0);
 	std::string newDeviceInstanceId;
 	if (creatingNewDevice) {
-		for (int getNewAttemptCounter = 0; getNewAttemptCounter < 2; ++getNewAttemptCounter) {
+		for (int getNewAttemptCounter = 0; getNewAttemptCounter < ZT_WINDOWS_NEW_TAP_SEARCH_ATTEMPTS; ++getNewAttemptCounter) {
+			// A newly created device only shows up in the registry once Windows has finished
+			// installing it, which can take a moment. Without waiting for it the join fails and
+			// leaves an orphaned device behind.
+			if (getNewAttemptCounter > 1)
+				Sleep(250);
+
 			for (DWORD subkeyIndex = 0;; ++subkeyIndex) {
 				DWORD type;
 				DWORD dataLen;
@@ -600,7 +719,7 @@ WindowsEthernetTap::WindowsEthernetTap(
 			if (_netCfgInstanceId.length() > 0) {
 				break;	 // found an unused zttap device
 			}
-			else {
+			else if (getNewAttemptCounter == 0) {
 				// no unused zttap devices, so create one
 				std::string errm = addNewPersistentTapDevice((std::string(_pathToHelpers) + WINENV.tapDriverPath).c_str(), newDeviceInstanceId);
 				if (errm.length() > 0)
@@ -622,11 +741,17 @@ WindowsEthernetTap::WindowsEthernetTap(
 		tmp = IF_TYPE_ETHERNET_CSMACD;
 		RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "*IfType", REG_DWORD, (LPCVOID)&tmp, sizeof(tmp));
 
-		if (creatingNewDevice) {
-			// Vista/2008 does not set this
-			if (newDeviceInstanceId.length() > 0)
-				RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "DeviceInstanceID", REG_SZ, newDeviceInstanceId.c_str(), (DWORD)newDeviceInstanceId.length());
+		// Determine which device actually owns our registry key (see _deviceInstanceIdForClassSubkey()).
+		// Also repair the stored value, which may have been set to another device by older versions.
+		{
+			const std::string iid(_deviceInstanceIdForClassSubkey(_mySubkeyName));
+			if ((iid.length() > 0) && (strcmp(iid.c_str(), _deviceInstanceId.c_str()) != 0)) {
+				_deviceInstanceId = iid;
+				RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "DeviceInstanceID", REG_SZ, iid.c_str(), (DWORD)(iid.length() + 1));
+			}
+		}
 
+		if (creatingNewDevice) {
 			// Set EnableDHCP to 0 by default on new devices
 			tmp = 0;
 			RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "EnableDHCP", REG_DWORD, (LPCVOID)&tmp, sizeof(tmp));
