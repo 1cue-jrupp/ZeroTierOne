@@ -1188,6 +1188,11 @@ void WindowsEthernetTap::threadMain() throw()
 				 *
 				 * Like Jesse Pinkman would say: "YEEEEAAH BITCH!" */
 				const uint32_t fakeIp = htonl(0x19fffffe);	 // 25.255.255.254 -- unrouted IPv4 block
+				// Windows identifies the network by this gateway MAC. Derive it from the network ID, not from
+				// the adapter's device GUID: the GUID changes whenever the adapter is recreated (leave/join,
+				// reinstall), and every new MAC made Windows create yet another network profile ("Network 1234")
+				// that starts out as Public.
+				const uint32_t fakeMacTail = (uint32_t)(_nwid ^ (_nwid >> 32));
 				for (int i = 0; i < 8; ++i) {
 					MIB_IPNET_ROW2 ipnr;
 					memset(&ipnr, 0, sizeof(ipnr));
@@ -1196,10 +1201,10 @@ void WindowsEthernetTap::threadMain() throw()
 					ipnr.InterfaceLuid.Value = _deviceLuid.Value;
 					ipnr.PhysicalAddress[0] = _mac[0] ^ 0x10;	// just make something up that's consistent and not part of this net
 					ipnr.PhysicalAddress[1] = 0x00;
-					ipnr.PhysicalAddress[2] = (UCHAR)((_deviceGuid.Data1 >> 24) & 0xff);
-					ipnr.PhysicalAddress[3] = (UCHAR)((_deviceGuid.Data1 >> 16) & 0xff);
-					ipnr.PhysicalAddress[4] = (UCHAR)((_deviceGuid.Data1 >> 8) & 0xff);
-					ipnr.PhysicalAddress[5] = (UCHAR)(_deviceGuid.Data1 & 0xff);
+					ipnr.PhysicalAddress[2] = (UCHAR)((fakeMacTail >> 24) & 0xff);
+					ipnr.PhysicalAddress[3] = (UCHAR)((fakeMacTail >> 16) & 0xff);
+					ipnr.PhysicalAddress[4] = (UCHAR)((fakeMacTail >> 8) & 0xff);
+					ipnr.PhysicalAddress[5] = (UCHAR)(fakeMacTail & 0xff);
 					ipnr.PhysicalAddressLength = 6;
 					ipnr.State = NlnsPermanent;
 					ipnr.IsRouter = 1;
