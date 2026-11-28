@@ -255,23 +255,52 @@ class _PingPeersThatNeedPing {
 	{
 		const std::vector<InetAddress>* const alwaysContactEndpoints = _alwaysContact.get(p->address());
 		if (alwaysContactEndpoints) {
-			ZT_PeerRole role = RR->topology->role(p->address());
+			if (RR->node->lowBandwidthModeEnabled()) {
+				ZT_PeerRole role = RR->topology->role(p->address());
 
-			// Contact upstream peers as infrequently as possible
-			int roleBasedTimerScale = (role == ZT_PEER_ROLE_LEAF) ? 2 : 16;
+				// Contact upstream peers as infrequently as possible
+				int roleBasedTimerScale = (role == ZT_PEER_ROLE_LEAF) ? 2 : 16;
 
-			// Unless we don't any have paths to the roots, then we shouldn't wait a long time to contact them
-			bool hasPaths = p->paths(RR->node->now()).size() > 0;
-			roleBasedTimerScale = (role != ZT_PEER_ROLE_LEAF && ! hasPaths) ? 0 : roleBasedTimerScale;
+				// Unless we don't any have paths to the roots, then we shouldn't wait a long time to contact them
+				bool hasPaths = p->paths(RR->node->now()).size() > 0;
+				roleBasedTimerScale = (role != ZT_PEER_ROLE_LEAF && ! hasPaths) ? 0 : roleBasedTimerScale;
 
-			if ((RR->node->now() - p->lastSentFullHello()) <= (ZT_PATH_HEARTBEAT_PERIOD * roleBasedTimerScale)) {
-				return;
+				if ((RR->node->now() - p->lastSentFullHello()) <= (ZT_PATH_HEARTBEAT_PERIOD * roleBasedTimerScale)) {
+					return;
+				}
 			}
 
+			// Outside of low-bandwidth mode upstreams are pinged like any other active peer: a HELLO every
+			// ZT_PEER_PING_PERIOD and a heartbeat every ZT_PATH_HEARTBEAT_PERIOD on each path. Upstreams
+			// relay our first packets to a peer and introduce us to it (RENDEZVOUS), so they must be able
+			// to reach us at any time. NATs and stateful firewalls commonly forget a UDP flow after as
+			// little as 30 seconds without traffic, so pinging less often leaves us unreachable for most
+			// of the time and makes new connections take minutes to establish.
 			const unsigned int sent = p->doPingAndKeepalive(_tPtr, _now);
-			bool contacted = (sent != 0);
 
-			if ((sent & 0x1) == 0) {   // bit 0x1 == IPv4 sent
+			// Address families (bit 0x1 == IPv4, bit 0x2 == IPv6) on which this peer has recently answered
+			unsigned int working = 0;
+			{
+				const std::vector<SharedPtr<Path> > paths(p->paths(_now));
+				for (std::vector<SharedPtr<Path> >::const_iterator i(paths.begin()); i != paths.end(); ++i) {
+					if ((_now - (*i)->lastIn()) < (ZT_PEER_PING_PERIOD + (ZT_PATH_HEARTBEAT_PERIOD * 2))) {
+						working |= ((*i)->address().ss_family == AF_INET) ? 0x1 : 0x2;
+					}
+				}
+			}
+
+			// Stable endpoints are only contacted for address families that have no working path and
+			// were not just pinged. Upstreams must be reachable over both IPv4 and IPv6 since they can
+			// only introduce us to a peer over an address family that we both have. If one family
+			// works, the other one is retried at the heartbeat rate rather than on every call, as it
+			// may simply not be available here.
+			unsigned int covered = sent | working;
+			if ((working) && (covered != 0x3) && (! p->rateGateStableEndpointContact(_now))) {
+				covered = 0x3;
+			}
+			bool contacted = (covered != 0);
+
+			if ((covered & 0x1) == 0) {
 				for (unsigned long k = 0, ptr = (unsigned long)RR->node->prng(); k < (unsigned long)alwaysContactEndpoints->size(); ++k) {
 					const InetAddress& addr = (*alwaysContactEndpoints)[ptr++ % alwaysContactEndpoints->size()];
 					if (addr.ss_family == AF_INET) {
@@ -282,7 +311,7 @@ class _PingPeersThatNeedPing {
 				}
 			}
 
-			if ((sent & 0x2) == 0) {   // bit 0x2 == IPv6 sent
+			if ((covered & 0x2) == 0) {
 				for (unsigned long k = 0, ptr = (unsigned long)RR->node->prng(); k < (unsigned long)alwaysContactEndpoints->size(); ++k) {
 					const InetAddress& addr = (*alwaysContactEndpoints)[ptr++ % alwaysContactEndpoints->size()];
 					if (addr.ss_family == AF_INET6) {
@@ -293,7 +322,7 @@ class _PingPeersThatNeedPing {
 				}
 			}
 
-			if ((! contacted) && (_bestCurrentUpstream)) {
+			if ((! contacted) && (_bestCurrentUpstream) && (p->rateGateStableEndpointContact(_now))) {
 				const SharedPtr<Path> up(_bestCurrentUpstream->getAppropriatePath(_now, true));
 				if (up) {
 					p->sendHELLO(_tPtr, up->localSocket(), up->address(), _now);

@@ -454,6 +454,18 @@ class Peer {
 	}
 
 	/**
+	 * Rate limit gate for contacting the stable endpoints of an upstream that already has a working path
+	 */
+	inline bool rateGateStableEndpointContact(const int64_t now)
+	{
+		if ((now - _lastStableEndpointContact) >= ZT_PATH_HEARTBEAT_PERIOD) {
+			_lastStableEndpointContact = now;
+			return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Rate limit gate for inbound WHOIS requests
 	 */
 	inline bool rateGateInboundWhoisRequest(const int64_t now)
@@ -689,6 +701,7 @@ class Peer {
 	int64_t _lastCredentialsReceived;
 	int64_t _lastTrustEstablishedPacketReceived;
 	int64_t _lastSentFullHello;
+	int64_t _lastStableEndpointContact;
 	int64_t _lastEchoCheck;
 
 	unsigned char _freeRandomByte;

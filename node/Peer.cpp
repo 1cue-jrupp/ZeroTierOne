@@ -37,6 +37,7 @@ Peer::Peer(const RuntimeEnvironment* renv, const Identity& myIdentity, const Ide
 	, _lastCredentialsReceived(0)
 	, _lastTrustEstablishedPacketReceived(0)
 	, _lastSentFullHello(0)
+	, _lastStableEndpointContact(0)
 	, _lastEchoCheck(0)
 	, _freeRandomByte((unsigned char)((uintptr_t)this >> 4) ^ ++s_freeRandomByteCounter)
 	, _vProto(0)
