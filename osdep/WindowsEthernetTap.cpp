@@ -789,7 +789,16 @@ WindowsEthernetTap::WindowsEthernetTap(
 		tmpsl = OSUtils::ztsnprintf(tmps, sizeof(tmps), "%d", mtu);
 		RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "MTU", REG_SZ, tmps, tmpsl);
 
+		// With ZT_WINDOWS_TAP_NDIS_ENDPOINT the adapter is an NDIS endpoint device (1), which Windows
+		// leaves out of network identification: no network profile, no entry in the Network and Sharing
+		// Center. Without it Windows creates one network per gateway MAC on the adapter, so a network
+		// with routes over many gateways shows up as many networks. An endpoint device has no firewall
+		// profile of its own, the profile of the machine's other networks applies to it.
+#ifdef ZT_WINDOWS_TAP_NDIS_ENDPOINT
+		DWORD tmp = 1;
+#else
 		DWORD tmp = 0;
+#endif
 		RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "*NdisDeviceType", REG_DWORD, (LPCVOID)&tmp, sizeof(tmp));
 		tmp = IF_TYPE_ETHERNET_CSMACD;
 		RegSetKeyValueA(nwAdapters, _mySubkeyName.c_str(), "*IfType", REG_DWORD, (LPCVOID)&tmp, sizeof(tmp));
