@@ -271,8 +271,12 @@ static std::string _deviceInstanceIdForClassSubkey(const std::string& subkeyName
 // UpdateDriverForPlugAndPlayDevices() instead (re)installs the driver on every device with our
 // hardware ID, which removes and restarts the adapters of all other joined networks and briefly
 // interrupts their traffic every time a network is joined. It is therefore only used as a fallback.
-static bool _installDriverOnDevice(HDEVINFO deviceInfoSet, PSP_DEVINFO_DATA deviceInfoData, const char* pathToInf)
+//
+// On failure, error is set to the Windows error code of the step that failed (ERROR_NOT_SUPPORTED
+// if this Windows version lacks the functions).
+static bool _installDriverOnDevice(HDEVINFO deviceInfoSet, PSP_DEVINFO_DATA deviceInfoData, const char* pathToInf, DWORD& error)
 {
+	error = ERROR_NOT_SUPPORTED;
 	if (! (WINENV.DiInstallDevice && WINENV.SetupDiGetDeviceInstallParamsA && WINENV.SetupDiSetDeviceInstallParamsA && WINENV.SetupDiBuildDriverInfoList))
 		return false;
 
@@ -280,23 +284,60 @@ static bool _installDriverOnDevice(HDEVINFO deviceInfoSet, PSP_DEVINFO_DATA devi
 	SP_DEVINSTALL_PARAMS_A installParams;
 	memset(&installParams, 0, sizeof(installParams));
 	installParams.cbSize = sizeof(installParams);
-	if (! WINENV.SetupDiGetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams))
+	if (! WINENV.SetupDiGetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams)) {
+		error = GetLastError();
 		return false;
+	}
 	const size_t pathLen = strlen(pathToInf);
-	if (pathLen >= sizeof(installParams.DriverPath))
+	if (pathLen >= sizeof(installParams.DriverPath)) {
+		error = ERROR_FILENAME_EXCED_RANGE;
 		return false;
+	}
 	memcpy(installParams.DriverPath, pathToInf, pathLen + 1);
 	installParams.Flags |= DI_ENUMSINGLEINF;
-	if (! WINENV.SetupDiSetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams))
+	if (! WINENV.SetupDiSetDeviceInstallParamsA(deviceInfoSet, deviceInfoData, &installParams)) {
+		error = GetLastError();
 		return false;
+	}
 
-	if (! WINENV.SetupDiBuildDriverInfoList(deviceInfoSet, deviceInfoData, SPDIT_COMPATDRIVER))
+	if (! WINENV.SetupDiBuildDriverInfoList(deviceInfoSet, deviceInfoData, SPDIT_COMPATDRIVER)) {
+		error = GetLastError();
 		return false;
-	if (! WINENV.SetupDiCallClassInstaller(DIF_SELECTBESTCOMPATDRV, deviceInfoSet, deviceInfoData))
+	}
+	if (! WINENV.SetupDiCallClassInstaller(DIF_SELECTBESTCOMPATDRV, deviceInfoSet, deviceInfoData)) {
+		error = GetLastError();
 		return false;
+	}
 
 	BOOL rebootRequired = FALSE;
-	return (WINENV.DiInstallDevice((HWND)0, deviceInfoSet, deviceInfoData, (PSP_DRVINFO_DATA_A)0, 0, &rebootRequired) != FALSE);
+	if (! WINENV.DiInstallDevice((HWND)0, deviceInfoSet, deviceInfoData, (PSP_DRVINFO_DATA_A)0, 0, &rebootRequired)) {
+		error = GetLastError();
+		return false;
+	}
+	error = ERROR_SUCCESS;
+	return true;
+}
+
+// True for errors that trying again cannot fix: the INF is missing or has no driver for this
+// hardware ID on this machine, e.g. an x64 driver on Windows on ARM64 (which runs x64 programs
+// but only loads ARM64 drivers).
+static bool _isPermanentInstallError(DWORD error)
+{
+	return (error == ERROR_NO_COMPAT_DRIVERS) || (error == ERROR_NO_DRIVER_SELECTED) || (error == ERROR_NO_MORE_ITEMS) || (error == ERROR_FILE_NOT_FOUND) || (error == ERROR_PATH_NOT_FOUND);
+}
+
+// Removes a device that was registered but could not get its driver. Left behind, it would stay
+// around without a driver and be picked up by Windows later (e.g. installed at the next boot).
+static void _removeDevice(HDEVINFO deviceInfoSet, PSP_DEVINFO_DATA deviceInfoData)
+{
+	SP_REMOVEDEVICE_PARAMS rmdParams;
+	memset(&rmdParams, 0, sizeof(rmdParams));
+	rmdParams.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+	rmdParams.ClassInstallHeader.InstallFunction = DIF_REMOVE;
+	rmdParams.Scope = DI_REMOVEDEVICE_GLOBAL;
+	rmdParams.HwProfile = 0;
+	if (WINENV.SetupDiSetClassInstallParamsA(deviceInfoSet, deviceInfoData, &rmdParams.ClassInstallHeader, sizeof(rmdParams)))
+		WINENV.SetupDiCallClassInstaller(DIF_REMOVE, deviceInfoSet, deviceInfoData);
 }
 
 }	// anonymous namespace
@@ -336,30 +377,42 @@ std::string WindowsEthernetTap::addNewPersistentTapDevice(const char* pathToInf,
 		return std::string("SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed");
 	}
 
-	// HACK: During upgrades, this can fail while the installer is still running. So retry with a 1s
-	// delay between attempts, first installing on just the new device and then (as a fallback) via
-	// UpdateDriverForPlugAndPlayDevices(), which disrupts all other ZeroTier adapters.
+	// Install the driver on just the new device. This can fail for a moment while Windows is busy
+	// with another installation, so a few attempts are made, 1s apart. This runs on the thread that
+	// processes traffic for all networks and blocks the control plane, so it must not take long:
+	// an error that cannot go away ends it at once. Only if this Windows cannot install on a single
+	// device is UpdateDriverForPlugAndPlayDevices() used, which disrupts all other ZeroTier adapters.
 	bool driverInstalled = false;
-	for (int retryCounter = 0; retryCounter < 10; ++retryCounter) {
-		if (_installDriverOnDevice(deviceInfoSet, &deviceInfoData, pathToInf)) {
+	DWORD installError = ERROR_SUCCESS;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		if (attempt > 0)
+			Sleep(1000);
+		if (_installDriverOnDevice(deviceInfoSet, &deviceInfoData, pathToInf, installError)) {
 			driverInstalled = true;
 			break;
 		}
-		else
-			Sleep(1000);
-	}
-	for (int retryCounter = 0; (! driverInstalled) && (retryCounter < 60); ++retryCounter) {
-		BOOL rebootRequired = FALSE;
-		if (WINENV.UpdateDriverForPlugAndPlayDevicesA((HWND)0, WINENV.tapDriverName.c_str(), pathToInf, INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &rebootRequired)) {
-			driverInstalled = true;
-			break;
+		if (installError == ERROR_NOT_SUPPORTED) {
+			BOOL rebootRequired = FALSE;
+			if (WINENV.UpdateDriverForPlugAndPlayDevicesA((HWND)0, WINENV.tapDriverName.c_str(), pathToInf, INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &rebootRequired)) {
+				driverInstalled = true;
+				break;
+			}
+			installError = GetLastError();
 		}
-		else
-			Sleep(1000);
+		if (_isPermanentInstallError(installError))
+			break;
 	}
 	if (! driverInstalled) {
+		_removeDevice(deviceInfoSet, &deviceInfoData);
 		WINENV.SetupDiDestroyDeviceInfoList(deviceInfoSet);
-		return std::string("UpdateDriverForPlugAndPlayDevices() failed (made 60 attempts)");
+		char errm[256];
+		OSUtils::ztsnprintf(
+			errm,
+			sizeof(errm),
+			"unable to install the zttap driver on the new device (Windows error 0x%.8lx%s)",
+			(unsigned long)installError,
+			(installError == ERROR_NO_COMPAT_DRIVERS) ? ": the driver in the INF file does not match this machine's architecture" : "");
+		return std::string(errm);
 	}
 
 	char iidbuf[1024];

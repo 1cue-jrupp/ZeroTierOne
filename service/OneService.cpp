@@ -609,15 +609,17 @@ static void _networkToJson(nlohmann::json& nj, NetworkState& ns)
 		(unsigned int)(ns.config().mac & 0xff));
 	nj["mac"] = tmp;
 	nj["name"] = ns.config().name;
-	nj["status"] = nstatus;
+	// A network without a tap (it could not be created) is reported as a port error whatever the
+	// stored config says: the config is from before the node learned about the failure.
+	nj["status"] = ns.tap() ? nstatus : "PORT_ERROR";
 	nj["type"] = ntype;
 	nj["mtu"] = ns.config().mtu;
 	nj["dhcp"] = (bool)(ns.config().dhcp != 0);
 	nj["bridge"] = (bool)(ns.config().bridge != 0);
 	nj["broadcastEnabled"] = (bool)(ns.config().broadcastEnabled != 0);
-	nj["portError"] = ns.config().portError;
+	nj["portError"] = ns.tap() ? ns.config().portError : -999;
 	nj["netconfRevision"] = ns.config().netconfRevision;
-	nj["portDeviceName"] = ns.tap()->deviceName();
+	nj["portDeviceName"] = ns.tap() ? ns.tap()->deviceName() : std::string();
 
 	OneService::NetworkSettings localSettings = ns.settings();
 
@@ -3588,6 +3590,10 @@ class OneServiceImpl : public OneService {
 
 		switch (op) {
 			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_UP:
+			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE:
+				// A network whose tap could not be created stays in _nets without a tap, so the control
+				// plane lists it (as PORT_ERROR) instead of hiding a network the node has joined, and
+				// creating the tap is tried again whenever the node reports a config update.
 				if (! n.tap()) {
 					try {
 						char friendlyName[128];
@@ -3645,30 +3651,23 @@ class OneServiceImpl : public OneService {
 #else
 						fprintf(stderr, "ERROR: unable to configure virtual network port: %s" ZT_EOL_S, exc.what());
 #endif
-						_nets.erase(nwid);
+						n.setConfig(nwc);
 						return -999;
 					}
 					catch (...) {
+						n.setConfig(nwc);
 						return -999;   // tap init failed
 					}
 				}
-				// After setting up tap, fall through to CONFIG_UPDATE since we also want to do this...
 
-			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE:
 				n.setConfig(nwc);
 
-				if (n.tap()) {	 // sanity check
-					// On Windows the tap may still be opening here. We don't wait for it since this
-					// runs on the thread that processes traffic for all networks: IPs added now are
-					// assigned by the tap thread once it is open, and routes that cannot be set yet
-					// are synced by the main loop as soon as the tap reports ready.
-					syncManagedStuff(n, true, true, true);
-					n.tap()->setMtu(nwc->mtu);
-				}
-				else {
-					_nets.erase(nwid);
-					return -999;   // tap init failed
-				}
+				// On Windows the tap may still be opening here. We don't wait for it since this
+				// runs on the thread that processes traffic for all networks: IPs added now are
+				// assigned by the tap thread once it is open, and routes that cannot be set yet
+				// are synced by the main loop as soon as the tap reports ready.
+				syncManagedStuff(n, true, true, true);
+				n.tap()->setMtu(nwc->mtu);
 				break;
 
 			case ZT_VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN:
